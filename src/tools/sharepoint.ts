@@ -7,8 +7,11 @@ import {
   type SearchHit,
 } from '../graph/client.js';
 import { logger } from '../utils/logger.js';
-import { graphIdPattern, graphIdSchema } from '../utils/graph-id.js';
+import { graphIdPattern, graphIdSchema, itemNameSchema } from '../utils/graph-id.js';
 import { formatFileSize, fetchAndParseContent } from '../utils/content-fetcher.js';
+import { audit } from '../utils/audit.js';
+import { decodeUploadContent } from './onedrive.js';
+import type { UserContext } from './mail.js';
 
 // Input schemas for SharePoint/Files tools
 export const listSitesInputSchema = z.object({
@@ -97,15 +100,112 @@ export const getFileInputSchema = z.object({
   item_id: graphIdSchema.describe('The ID of the file to retrieve'),
 });
 
+// Write-tool input schemas
+const conflictBehaviorSchema = z
+  .enum(['rename', 'replace', 'fail'])
+  .optional()
+  .default('rename')
+  .describe(
+    "What to do when an item with the same name exists: 'rename' (default, auto-renames), 'replace' (overwrite), 'fail' (error)"
+  );
+
+export const spUploadFileInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive (document library) to upload into'),
+  file_name: itemNameSchema.describe('Name for the new file, including extension'),
+  content: z
+    .string()
+    .min(1)
+    .max(20_000_000)
+    .describe('The file content, either plain text or base64-encoded binary (set content_encoding)'),
+  content_encoding: z
+    .enum(['text', 'base64'])
+    .optional()
+    .default('text')
+    .describe("'text' (default) for plain text, 'base64' for binary content"),
+  parent_id: z
+    .string()
+    .regex(graphIdPattern, 'Invalid folder ID format')
+    .optional()
+    .describe('Target folder ID from sp_list_children. Omit to upload to the drive root.'),
+  conflict_behavior: conflictBehaviorSchema,
+});
+
+export const spCreateFolderInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive to create the folder in'),
+  name: itemNameSchema.describe('Name for the new folder'),
+  parent_id: z
+    .string()
+    .regex(graphIdPattern, 'Invalid folder ID format')
+    .optional()
+    .describe('Parent folder ID from sp_list_children. Omit to create in the drive root.'),
+  conflict_behavior: conflictBehaviorSchema,
+});
+
+export const spRenameItemInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive containing the item'),
+  item_id: graphIdSchema.describe('The ID of the file or folder to rename'),
+  new_name: itemNameSchema.describe('The new name, including extension for files'),
+});
+
+export const spMoveItemInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive containing the item'),
+  item_id: graphIdSchema.describe('The ID of the file or folder to move'),
+  target_folder_id: graphIdSchema.describe('The ID of the destination folder (same drive)'),
+  new_name: itemNameSchema.optional().describe('Optionally rename the item while moving'),
+});
+
+export const spCopyItemInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive containing the item'),
+  item_id: graphIdSchema.describe('The ID of the file or folder to copy'),
+  target_drive_id: graphIdSchema
+    .optional()
+    .describe('Destination drive ID for cross-drive copies. Omit to copy within the same drive.'),
+  target_folder_id: graphIdSchema
+    .optional()
+    .describe('Destination folder ID. Omit to copy into the same folder (then set new_name).'),
+  new_name: itemNameSchema.optional().describe('Name for the copy'),
+});
+
+export const spDeleteItemInputSchema = z.object({
+  drive_id: graphIdSchema.describe('The ID of the drive containing the item'),
+  item_id: graphIdSchema.describe('The ID of the file or folder to delete'),
+});
+
 export type ListSitesInput = z.infer<typeof listSitesInputSchema>;
 export type ListDrivesInput = z.infer<typeof listDrivesInputSchema>;
 export type ListChildrenInput = z.infer<typeof listChildrenInputSchema>;
 export type GetFileInput = z.infer<typeof getFileInputSchema>;
 export type SearchFilesInput = z.infer<typeof searchFilesInputSchema>;
 export type SearchAndReadInput = z.infer<typeof searchAndReadInputSchema>;
+export type SpUploadFileInput = z.infer<typeof spUploadFileInputSchema>;
+export type SpCreateFolderInput = z.infer<typeof spCreateFolderInputSchema>;
+export type SpRenameItemInput = z.infer<typeof spRenameItemInputSchema>;
+export type SpMoveItemInput = z.infer<typeof spMoveItemInputSchema>;
+export type SpCopyItemInput = z.infer<typeof spCopyItemInputSchema>;
+export type SpDeleteItemInput = z.infer<typeof spDeleteItemInputSchema>;
 
 // Maximum file size for content retrieval (20MB)
 const MAX_FILE_SIZE = 20 * 1024 * 1024;
+
+// Maximum decoded upload size (bounds memory use; >4MB uses an upload session)
+const MAX_UPLOAD_SIZE = 15 * 1024 * 1024;
+
+/**
+ * Map Graph 404s to an error with a remediation hint. Returns the error so call
+ * sites keep an explicit `throw` (control-flow analysis under noImplicitReturns).
+ */
+function enrichNotFoundError(err: unknown, driveId: string, itemId: string): Error {
+  const code = (err as { code?: string }).code;
+  const statusCode = (err as { statusCode?: number }).statusCode;
+  if (code === 'itemNotFound' || (statusCode === 404 && !code)) {
+    const hint = `Item not found: '${itemId}' in drive '${driveId}'. The IDs may be stale. Remediation: call sp_list_drives for a fresh drive_id, then sp_list_children for fresh item IDs, and retry.`;
+    const enrichedError = new Error(hint) as Error & { code?: string; statusCode?: number };
+    enrichedError.code = code ?? 'itemNotFound';
+    enrichedError.statusCode = statusCode ?? 404;
+    return enrichedError;
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
 
 
 // Output formatters
@@ -152,7 +252,33 @@ function formatDriveItem(item: GraphDriveItem): object {
 
 // Tool implementations
 export class SharePointTools {
-  constructor(private graphClient: GraphClient) {}
+  constructor(
+    private graphClient: GraphClient,
+    private userContext?: UserContext
+  ) {}
+
+  private auditFile(
+    event:
+      | 'file.created'
+      | 'file.folder_created'
+      | 'file.renamed'
+      | 'file.moved'
+      | 'file.copied'
+      | 'file.deleted'
+      | 'file.permanently_deleted',
+    context: { driveId: string; itemId?: string; fileName?: string; targetId?: string },
+    message: string
+  ): void {
+    audit(
+      {
+        event,
+        userId: this.userContext?.userId,
+        userEmail: this.userContext?.userEmail,
+        ...context,
+      },
+      message
+    );
+  }
 
   /**
    * List accessible SharePoint sites
@@ -485,6 +611,261 @@ export class SharePointTools {
 
     return result;
   }
+
+  // === Write operations (registered only when ENABLE_WRITE_TOOLS=true) ===
+
+  async uploadFile(input: SpUploadFileInput): Promise<object> {
+    const validated = spUploadFileInputSchema.parse(input);
+
+    const buffer = decodeUploadContent(validated.content, validated.content_encoding);
+    if (buffer.length > MAX_UPLOAD_SIZE) {
+      throw new Error(
+        `Upload too large (${formatFileSize(buffer.length)}). Maximum: ${formatFileSize(MAX_UPLOAD_SIZE)}.`
+      );
+    }
+
+    logger.debug(
+      { driveId: validated.drive_id, fileName: validated.file_name, size: buffer.length },
+      'Uploading file to SharePoint drive'
+    );
+
+    try {
+      const item = await this.graphClient.uploadFile({
+        driveId: validated.drive_id,
+        fileName: validated.file_name,
+        content: buffer,
+        parentItemId: validated.parent_id,
+        conflictBehavior: validated.conflict_behavior,
+      });
+
+      this.auditFile(
+        'file.created',
+        {
+          driveId: validated.drive_id,
+          itemId: item.id,
+          fileName: item.name ?? validated.file_name,
+        },
+        `File uploaded to SharePoint drive (${buffer.length} bytes)`
+      );
+
+      return {
+        ...(formatDriveItem(item) as Record<string, unknown>),
+        uploaded: true,
+        drive_id: validated.drive_id,
+        _note:
+          item.name !== validated.file_name
+            ? `The file was auto-renamed to '${item.name}' because an item with the requested name already existed.`
+            : undefined,
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.parent_id ?? 'root');
+    }
+  }
+
+  async createFolder(input: SpCreateFolderInput): Promise<object> {
+    const validated = spCreateFolderInputSchema.parse(input);
+
+    logger.debug({ driveId: validated.drive_id, name: validated.name }, 'Creating SharePoint folder');
+
+    try {
+      const item = await this.graphClient.createFolder({
+        driveId: validated.drive_id,
+        name: validated.name,
+        parentItemId: validated.parent_id,
+        conflictBehavior: validated.conflict_behavior,
+      });
+
+      this.auditFile(
+        'file.folder_created',
+        { driveId: validated.drive_id, itemId: item.id, fileName: item.name ?? validated.name },
+        'Folder created in SharePoint drive'
+      );
+
+      return {
+        ...(formatDriveItem(item) as Record<string, unknown>),
+        created: true,
+        drive_id: validated.drive_id,
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.parent_id ?? 'root');
+    }
+  }
+
+  async renameItem(input: SpRenameItemInput): Promise<object> {
+    const validated = spRenameItemInputSchema.parse(input);
+
+    logger.debug({ driveId: validated.drive_id, itemId: validated.item_id }, 'Renaming SharePoint item');
+
+    try {
+      const item = await this.graphClient.renameDriveItem(
+        validated.drive_id,
+        validated.item_id,
+        validated.new_name
+      );
+
+      this.auditFile(
+        'file.renamed',
+        {
+          driveId: validated.drive_id,
+          itemId: validated.item_id,
+          fileName: item.name ?? validated.new_name,
+        },
+        'Item renamed in SharePoint drive'
+      );
+
+      return {
+        ...(formatDriveItem(item) as Record<string, unknown>),
+        renamed: true,
+        drive_id: validated.drive_id,
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.item_id);
+    }
+  }
+
+  async moveItem(input: SpMoveItemInput): Promise<object> {
+    const validated = spMoveItemInputSchema.parse(input);
+
+    logger.debug(
+      {
+        driveId: validated.drive_id,
+        itemId: validated.item_id,
+        targetFolderId: validated.target_folder_id,
+      },
+      'Moving SharePoint item'
+    );
+
+    try {
+      const item = await this.graphClient.moveDriveItem({
+        driveId: validated.drive_id,
+        itemId: validated.item_id,
+        targetParentId: validated.target_folder_id,
+        newName: validated.new_name,
+      });
+
+      this.auditFile(
+        'file.moved',
+        {
+          driveId: validated.drive_id,
+          itemId: validated.item_id,
+          targetId: validated.target_folder_id,
+          fileName: item.name,
+        },
+        'Item moved within SharePoint drive'
+      );
+
+      return {
+        ...(formatDriveItem(item) as Record<string, unknown>),
+        moved: true,
+        drive_id: validated.drive_id,
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.item_id);
+    }
+  }
+
+  async copyItem(input: SpCopyItemInput): Promise<object> {
+    const validated = spCopyItemInputSchema.parse(input);
+
+    logger.debug(
+      {
+        driveId: validated.drive_id,
+        itemId: validated.item_id,
+        targetDriveId: validated.target_drive_id,
+        targetFolderId: validated.target_folder_id,
+      },
+      'Copying SharePoint item'
+    );
+
+    try {
+      const result = await this.graphClient.copyDriveItem({
+        driveId: validated.drive_id,
+        itemId: validated.item_id,
+        targetDriveId: validated.target_drive_id,
+        targetParentId: validated.target_folder_id,
+        newName: validated.new_name,
+      });
+
+      this.auditFile(
+        'file.copied',
+        {
+          driveId: validated.drive_id,
+          itemId: validated.item_id,
+          targetId: validated.target_folder_id ?? validated.target_drive_id,
+        },
+        'Item copied in SharePoint drive'
+      );
+
+      if (result.status === 'inProgress') {
+        return {
+          copy_status: 'inProgress',
+          _note:
+            'The copy continues server-side. Call sp_list_children on the target folder in a few seconds to see the new item.',
+        };
+      }
+
+      return {
+        ...(formatDriveItem(result.item) as Record<string, unknown>),
+        copy_status: 'completed',
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.item_id);
+    }
+  }
+
+  async deleteItem(input: SpDeleteItemInput): Promise<object> {
+    const validated = spDeleteItemInputSchema.parse(input);
+
+    logger.debug({ driveId: validated.drive_id, itemId: validated.item_id }, 'Deleting SharePoint item');
+
+    try {
+      await this.graphClient.deleteDriveItem(validated.drive_id, validated.item_id);
+
+      this.auditFile(
+        'file.deleted',
+        { driveId: validated.drive_id, itemId: validated.item_id },
+        'Item soft-deleted in SharePoint drive (recycle bin)'
+      );
+
+      return {
+        deleted: true,
+        drive_id: validated.drive_id,
+        item_id: validated.item_id,
+        _note: 'Item moved to the site recycle bin; it can be restored from the SharePoint web UI.',
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.item_id);
+    }
+  }
+
+  async deleteItemPermanent(input: SpDeleteItemInput): Promise<object> {
+    const validated = spDeleteItemInputSchema.parse(input);
+
+    logger.debug(
+      { driveId: validated.drive_id, itemId: validated.item_id },
+      'Permanently deleting SharePoint item'
+    );
+
+    try {
+      await this.graphClient.permanentDeleteDriveItem(validated.drive_id, validated.item_id);
+
+      this.auditFile(
+        'file.permanently_deleted',
+        { driveId: validated.drive_id, itemId: validated.item_id },
+        'Item PERMANENTLY deleted from SharePoint drive'
+      );
+
+      return {
+        deleted: true,
+        permanent: true,
+        drive_id: validated.drive_id,
+        item_id: validated.item_id,
+        _note: 'Item permanently deleted. It CANNOT be restored.',
+      };
+    } catch (err) {
+      throw enrichNotFoundError(err, validated.drive_id, validated.item_id);
+    }
+  }
 }
 
 // Tool definitions for MCP registration
@@ -613,6 +994,170 @@ export const sharePointToolDefinitions = [
         item_id: {
           type: 'string',
           description: 'The EXACT file ID from the most recent sp_search or sp_list_children response.',
+        },
+      },
+      required: ['drive_id', 'item_id'],
+    },
+  },
+  {
+    name: 'sp_upload_file',
+    description:
+      'Upload (create) a file in a SharePoint document library or any drive by drive_id. Provide plain text content, or base64 for binary files (set content_encoding="base64"). ' +
+      'By default a name conflict auto-renames the new file (conflict_behavior="rename"); "replace" OVERWRITES the existing file.',
+    requiresWrite: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: {
+          type: 'string',
+          description: 'The EXACT drive ID from sp_list_drives or sp_search. Do not guess.',
+        },
+        file_name: {
+          type: 'string',
+          description: 'Name for the new file, including extension (no / \\ : * ? " < > | characters).',
+        },
+        content: {
+          type: 'string',
+          description: 'The file content: plain text, or base64 when content_encoding="base64".',
+        },
+        content_encoding: {
+          type: 'string',
+          enum: ['text', 'base64'],
+          description: '"text" (default) or "base64" for binary content.',
+        },
+        parent_id: {
+          type: 'string',
+          description: 'Target folder ID from sp_list_children. Omit to upload to the drive root.',
+        },
+        conflict_behavior: {
+          type: 'string',
+          enum: ['rename', 'replace', 'fail'],
+          description: 'On name conflict: "rename" (default), "replace" (overwrite!), or "fail".',
+        },
+      },
+      required: ['drive_id', 'file_name', 'content'],
+    },
+  },
+  {
+    name: 'sp_create_folder',
+    description:
+      'Create a folder in a SharePoint document library or any drive by drive_id. Omit parent_id to create it in the drive root.',
+    requiresWrite: true,
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The EXACT drive ID from sp_list_drives.' },
+        name: { type: 'string', description: 'Name for the new folder.' },
+        parent_id: {
+          type: 'string',
+          description: 'Parent folder ID from sp_list_children. Omit for the drive root.',
+        },
+        conflict_behavior: {
+          type: 'string',
+          enum: ['rename', 'replace', 'fail'],
+          description: 'On name conflict: "rename" (default), "replace", or "fail".',
+        },
+      },
+      required: ['drive_id', 'name'],
+    },
+  },
+  {
+    name: 'sp_rename_item',
+    description:
+      'Rename a file or folder in a SharePoint drive. IDs MUST come from recent sp_list_children or sp_search responses.',
+    requiresWrite: true,
+    annotations: { destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The drive ID containing the item.' },
+        item_id: { type: 'string', description: 'The ID of the file or folder to rename.' },
+        new_name: { type: 'string', description: 'The new name, including extension for files.' },
+      },
+      required: ['drive_id', 'item_id', 'new_name'],
+    },
+  },
+  {
+    name: 'sp_move_item',
+    description:
+      'Move a file or folder to another folder within the SAME drive. Cross-drive moves are not supported by Microsoft Graph — use sp_copy_item to the target drive, then sp_delete_item. ' +
+      'IDs MUST come from recent sp_list_children responses.',
+    requiresWrite: true,
+    annotations: { destructiveHint: true, idempotentHint: false },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The drive ID containing the item.' },
+        item_id: { type: 'string', description: 'The ID of the file or folder to move.' },
+        target_folder_id: {
+          type: 'string',
+          description: 'The ID of the destination folder in the SAME drive.',
+        },
+        new_name: { type: 'string', description: 'Optionally rename the item while moving.' },
+      },
+      required: ['drive_id', 'item_id', 'target_folder_id'],
+    },
+  },
+  {
+    name: 'sp_copy_item',
+    description:
+      'Copy a file or folder within a drive or to another drive (set target_drive_id). Omit targets to copy into the same folder (then provide new_name). ' +
+      'Copies run server-side and may complete asynchronously — if copy_status is "inProgress", list the target folder a few seconds later.',
+    requiresWrite: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The drive ID containing the source item.' },
+        item_id: { type: 'string', description: 'The ID of the file or folder to copy.' },
+        target_drive_id: {
+          type: 'string',
+          description: 'Destination drive ID for cross-drive copies. Omit for the same drive.',
+        },
+        target_folder_id: {
+          type: 'string',
+          description: 'Destination folder ID. Omit to copy into the same folder.',
+        },
+        new_name: { type: 'string', description: 'Name for the copy.' },
+      },
+      required: ['drive_id', 'item_id'],
+    },
+  },
+  {
+    name: 'sp_delete_item',
+    description:
+      'Delete a file or folder from a SharePoint drive. The item moves to the site recycle bin and can be restored by the user (soft delete). ' +
+      'Only call this when the user explicitly asked to delete this item.',
+    requiresWrite: true,
+    annotations: { destructiveHint: true, idempotentHint: true },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The drive ID containing the item.' },
+        item_id: {
+          type: 'string',
+          description: 'The EXACT item ID from a recent sp_list_children or sp_search response.',
+        },
+      },
+      required: ['drive_id', 'item_id'],
+    },
+  },
+  {
+    name: 'sp_delete_item_permanent',
+    description:
+      'PERMANENTLY delete a file or folder from a SharePoint drive, bypassing the recycle bin. THIS CANNOT BE UNDONE. ' +
+      'Only call this when the user explicitly asked for permanent deletion of this specific item.',
+    requiresWrite: true,
+    requiresPermanentDelete: true,
+    annotations: { destructiveHint: true, idempotentHint: true },
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        drive_id: { type: 'string', description: 'The drive ID containing the item.' },
+        item_id: {
+          type: 'string',
+          description: 'The EXACT item ID from a recent sp_list_children or sp_search response.',
         },
       },
       required: ['drive_id', 'item_id'],

@@ -12,7 +12,7 @@ import { logger, createRequestLogger } from './utils/logger.js';
 import { oauthClient } from './auth/oauth.js';
 import { sessionManager, type UserSession, type TokenSet } from './auth/session.js';
 import { createGraphClient } from './graph/client.js';
-import { ToolExecutor, allToolDefinitions } from './tools/index.js';
+import { ToolExecutor, getEnabledToolDefinitions } from './tools/index.js';
 import { oauthRouter } from './oauth/routes.js';
 import { bearerAuthMiddleware, requireMcpAuth } from './oauth/middleware.js';
 import { audit } from './utils/audit.js';
@@ -526,17 +526,19 @@ async function handleInitialize(
 }
 
 async function handleToolsList(req: Request): Promise<object> {
+  const enabledTools = getEnabledToolDefinitions();
+
   // Check authentication
   if (!req.session?.tokens) {
     return {
-      tools: allToolDefinitions.map((tool) => ({
+      tools: enabledTools.map((tool) => ({
         ...tool,
         description: `${tool.description} [Requires authentication - visit ${config.baseUrl}/auth/login]`,
       })),
     };
   }
 
-  return { tools: allToolDefinitions };
+  return { tools: enabledTools };
 }
 
 async function handleToolsCall(

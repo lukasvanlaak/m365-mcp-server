@@ -15,7 +15,14 @@ export type AuditEvent =
   | 'oauth.token_refreshed'
   | 'oauth.token_revoked'
   | 'tool.executed'
-  | 'tool.file_accessed';
+  | 'tool.file_accessed'
+  | 'file.created'
+  | 'file.folder_created'
+  | 'file.renamed'
+  | 'file.moved'
+  | 'file.copied'
+  | 'file.deleted'
+  | 'file.permanently_deleted';
 
 interface AuditContext {
   event: AuditEvent;
@@ -26,6 +33,8 @@ interface AuditContext {
   toolName?: string;
   fileName?: string;
   driveId?: string;
+  itemId?: string;
+  targetId?: string;
   [key: string]: unknown;
 }
 
