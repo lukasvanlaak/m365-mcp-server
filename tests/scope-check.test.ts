@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { hasRequiredGraphScopes } from '../src/utils/scope-check.js';
+import {
+  BASE_GRAPH_SCOPES,
+  WRITE_GRAPH_SCOPES,
+  computeGraphScopes,
+} from '../src/utils/config.js';
 
 describe('hasRequiredGraphScopes', () => {
   it('should return true when all Graph scopes are present', () => {
@@ -70,5 +75,45 @@ describe('hasRequiredGraphScopes', () => {
 
   it('should return false for empty granted string', () => {
     expect(hasRequiredGraphScopes('')).toBe(false);
+  });
+});
+
+describe('computeGraphScopes', () => {
+  it('returns only the base scopes when write tools are disabled', () => {
+    expect(computeGraphScopes(false)).toEqual(BASE_GRAPH_SCOPES);
+  });
+
+  it('appends exactly the write scopes when write tools are enabled', () => {
+    expect(computeGraphScopes(true)).toEqual([...BASE_GRAPH_SCOPES, ...WRITE_GRAPH_SCOPES]);
+  });
+
+  it('write scopes are Files.ReadWrite.All and Sites.ReadWrite.All', () => {
+    expect(WRITE_GRAPH_SCOPES).toEqual([
+      'https://graph.microsoft.com/Files.ReadWrite.All',
+      'https://graph.microsoft.com/Sites.ReadWrite.All',
+    ]);
+  });
+
+  it('returns fresh arrays (no shared mutable state)', () => {
+    const a = computeGraphScopes(false);
+    a.push('mutated');
+    expect(computeGraphScopes(false)).not.toContain('mutated');
+  });
+});
+
+describe('hasRequiredGraphScopes with write scopes required', () => {
+  const readOnlyGranted = BASE_GRAPH_SCOPES.join(' ');
+  const fullGranted = [...BASE_GRAPH_SCOPES, ...WRITE_GRAPH_SCOPES].join(' ');
+
+  it('a read-only session fails the check when write scopes are required', () => {
+    expect(hasRequiredGraphScopes(readOnlyGranted, computeGraphScopes(true))).toBe(false);
+  });
+
+  it('a session with write scopes passes the check', () => {
+    expect(hasRequiredGraphScopes(fullGranted, computeGraphScopes(true))).toBe(true);
+  });
+
+  it('a session with write scopes still passes a read-only requirement (flag off-flip is safe)', () => {
+    expect(hasRequiredGraphScopes(fullGranted, computeGraphScopes(false))).toBe(true);
   });
 });
