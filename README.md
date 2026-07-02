@@ -137,6 +137,13 @@ All email tools accept an optional `mailbox` parameter (email address or user ID
 | `sp_list_drives` | List drives (OneDrive/document libraries) |
 | `sp_list_children` | List folder contents |
 | `sp_get_file` | Get file content with automatic document parsing (PDF, Word, Excel, PowerPoint → text). Max 20MB |
+| `sp_upload_file` | Upload a file (text or base64) to any drive — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_create_folder` | Create a folder — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_rename_item` | Rename a file or folder — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_move_item` | Move within the same drive — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_copy_item` | Copy within or across drives (async) — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_delete_item` | Soft-delete to the site recycle bin — requires `ENABLE_WRITE_TOOLS=true` |
+| `sp_delete_item_permanent` | Permanently delete (bypasses recycle bin) — additionally requires `ENABLE_PERMANENT_DELETE=true` |
 
 ### OneDrive Tools
 
@@ -148,6 +155,15 @@ All email tools accept an optional `mailbox` parameter (email address or user ID
 | `od_search` | Search for files in personal OneDrive only |
 | `od_recent` | List recently accessed files |
 | `od_shared_with_me` | List files shared with you by others |
+| `od_upload_file` | Upload a file (text or base64) to personal OneDrive — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_create_folder` | Create a folder — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_rename_item` | Rename a file or folder — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_move_item` | Move within personal OneDrive — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_copy_item` | Copy a file or folder (async) — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_delete_item` | Soft-delete to the recycle bin — requires `ENABLE_WRITE_TOOLS=true` |
+| `od_delete_item_permanent` | Permanently delete (bypasses recycle bin) — additionally requires `ENABLE_PERMANENT_DELETE=true` |
+
+Write tools are hidden from `tools/list` and rejected at execution unless the flags are set. Uploads and folder creation default to `conflict_behavior: "rename"` (no silent overwrite). Enabling `ENABLE_WRITE_TOOLS` adds `Files.ReadWrite.All` + `Sites.ReadWrite.All` to the requested scopes — existing sessions are invalidated once and users re-authenticate with an incremental-consent prompt. See [ADR 0002](docs/adr/0002-write-operations.md).
 
 ### Calendar Tools
 
@@ -176,7 +192,8 @@ Requires `Calendars.Read` permission (no admin consent needed). Provide `start_d
 ## Security
 
 - **OAuth 2.1 + PKCE**: Required for all authentication flows
-- **Delegated Permissions Only**: No app-only access, read-only Graph scopes (`Mail.Read.Shared` requires admin consent)
+- **Delegated Permissions Only**: No app-only access; read-only Graph scopes by default — write scopes (`Files.ReadWrite.All`, `Sites.ReadWrite.All`) are requested only when `ENABLE_WRITE_TOOLS=true` (`Mail.Read.Shared` requires admin consent)
+- **Write Operations Opt-in**: File write tools are disabled by default; deletes are soft (recycle bin) unless `ENABLE_PERMANENT_DELETE=true`; every mutation is audit-logged ([ADR 0002](docs/adr/0002-write-operations.md))
 - **Token Encryption**: AES-256-GCM encryption for session tokens at rest
 - **PII Redaction**: Sensitive data (tokens, emails, secrets) filtered from logs
 - **Structured Audit Logging**: Security events logged with correlation IDs
@@ -230,6 +247,8 @@ See [docs/security/threat-model.md](docs/security/threat-model.md) for full secu
 | `FILE_PARSE_TIMEOUT_MS` | No | 30000 | Document parsing timeout |
 | `FILE_PARSE_MAX_OUTPUT_KB` | No | 500 | Max parsed text output size |
 | `HANDLE_TTL_SECONDS` | No | 86400 | How long a mail reference id stays resolvable |
+| `ENABLE_WRITE_TOOLS` | No | false | Register file write tools and request write scopes (one-time re-auth on enable) |
+| `ENABLE_PERMANENT_DELETE` | No | false | Additionally register permanent-delete tools (requires `ENABLE_WRITE_TOOLS=true`) |
 
 ## Development
 
@@ -301,7 +320,9 @@ Other binary formats are returned as base64. Parsed text output is limited to 50
 - Parsed text output capped at 500KB (configurable via `FILE_PARSE_MAX_OUTPUT_KB`)
 - SharePoint site listing requires search query (Graph API limitation)
 - Refresh tokens limited to 24 hours for SPA scenarios
-- No write operations (read-only by design)
+- Write operations disabled by default — opt-in via `ENABLE_WRITE_TOOLS` (permanent delete additionally via `ENABLE_PERMANENT_DELETE`); mail/calendar/Teams remain read-only for now
+- Uploads via MCP are practically capped at ~700KB binary (1MB JSON body limit; base64 overhead) even though the Graph upload-session path supports larger files
+- Cross-drive moves are not supported by Microsoft Graph — copy to the target drive, then delete the original
 - Access tokens (JWTs) are stateless and cannot be directly revoked (expire naturally)
 
 ## License

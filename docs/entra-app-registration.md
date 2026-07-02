@@ -101,9 +101,18 @@ export AZURE_CLIENT_SECRET="your-secret-value-here"
 | `User.Read` | User | Read user profile | No |
 | `Mail.Read` | Mail | Read user mail | No |
 | `Mail.Read.Shared` | Mail | Read shared mailbox mail | **Yes** |
-| `Files.Read` | Files | Read user files | No |
+| `Files.Read.All` | Files | Read all files the user can access (OneDrive + SharePoint drives) | No |
 | `Sites.Read.All` | Sites | Read SharePoint sites | No |
 | `Calendars.Read` | Calendar | Read user calendars and events | No |
+
+### Write Permissions (only when `ENABLE_WRITE_TOOLS=true`)
+
+Only needed if the deployment enables file write tools (see [ADR 0002](adr/0002-write-operations.md)):
+
+| Permission | Category | Description | Admin Consent |
+|------------|----------|-------------|---------------|
+| `Files.ReadWrite.All` | Files | Create/modify/delete files the user can access | No |
+| `Sites.ReadWrite.All` | Sites | Write access to SharePoint site content | No |
 
 ### Adding Permissions
 
@@ -113,9 +122,11 @@ Search and add each permission:
 3. Search: `User.Read` → Check → Add permissions
 4. Search: `Mail.Read` → Check → Add permissions
 5. Search: `Mail.Read.Shared` → Check → Add permissions
-6. Search: `Files.Read` → Check → Add permissions
+6. Search: `Files.Read.All` → Check → Add permissions
 7. Search: `Sites.Read.All` → Check → Add permissions
 8. Search: `Calendars.Read` → Check → Add permissions
+9. (Write deployments only) Search: `Files.ReadWrite.All` → Check → Add permissions
+10. (Write deployments only) Search: `Sites.ReadWrite.All` → Check → Add permissions
 
 ### Permission Summary
 
@@ -123,7 +134,7 @@ After adding, your permissions should look like:
 
 | API | Permission | Type | Status |
 |-----|------------|------|--------|
-| Microsoft Graph | Files.Read | Delegated | ⏳ Not granted |
+| Microsoft Graph | Files.Read.All | Delegated | ⏳ Not granted |
 | Microsoft Graph | Mail.Read | Delegated | ⏳ Not granted |
 | Microsoft Graph | Mail.Read.Shared | Delegated | ⏳ Not granted |
 | Microsoft Graph | Sites.Read.All | Delegated | ⏳ Not granted |

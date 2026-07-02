@@ -40,7 +40,7 @@ This document outlines the security threats, mitigations, and residual risks for
 | Client Secret | CRITICAL | Azure AD application credential |
 | User Email Content | HIGH | Email messages accessed via Graph API |
 | Shared Mailbox Content | HIGH | Shared mailbox messages accessed via Graph API (requires `Mail.Read.Shared` + admin consent) |
-| User Files | HIGH | OneDrive/SharePoint files accessed via Graph API |
+| User Files | HIGH | OneDrive/SharePoint files accessed via Graph API (writable — upload/rename/move/copy/delete — when `ENABLE_WRITE_TOOLS=true`, see section 7) |
 
 ## Threats and Mitigations
 
@@ -215,6 +215,43 @@ This document outlines the security threats, mitigations, and residual risks for
   - ✅ Input validated via Zod schema (string, 1-256 chars)
 - **Residual Risk**: LOW (Graph API enforces mailbox delegation, returns 403 for unauthorized access)
 
+### 7. Write Operations (opt-in via `ENABLE_WRITE_TOOLS`, see ADR 0002)
+
+Write tools for OneDrive/SharePoint are disabled by default. All threats in
+this section only apply to deployments that explicitly enable them.
+
+#### T7.1: Prompt-Injection-Driven Destructive Writes
+- **Risk**: HIGH (when write tools enabled)
+- **Attack Vector**: Attacker-controlled content (email, document) instructs the LLM to delete or overwrite the user's files
+- **Mitigations**:
+  - ✅ Write tools are opt-in per deployment (`ENABLE_WRITE_TOOLS=false` default)
+  - ✅ Deletes are soft by default — items go to the recycle bin and are user-restorable
+  - ✅ Permanent deletion requires a second flag (`ENABLE_PERMANENT_DELETE`) and is a separate tool name, so MCP clients can require human approval for it specifically
+  - ✅ Uploads/creates default to `conflict_behavior: rename` — no silent overwrite
+  - ✅ Every mutation emits an audit event with user identity and item ids
+  - ✅ Delegated permissions cap the blast radius to what the signed-in user can already touch
+  - ✅ Destructive tools carry `destructiveHint` annotations and explicit-user-intent descriptions
+- **Residual Risk**: MEDIUM — a model with client-side auto-approved write tools can still soft-delete or modify files on injected instructions. Client-side per-tool approval is the real control; deployers accept this risk when enabling the flag.
+
+#### T7.2: Unintended Modification / Overwrite
+- **Risk**: MEDIUM
+- **Attack Vector**: Model writes to the wrong target (stale/hallucinated IDs) or overwrites existing content
+- **Mitigations**:
+  - ✅ Target IDs are validated (Zod + Graph ID pattern) and must come from prior list responses; 404s return remediation hints instead of retry loops
+  - ✅ Item names validated against OneDrive/SharePoint illegal characters (also path-injection defense for `:/{name}:` upload URLs)
+  - ✅ `replace` only on explicit request; no bulk operations exposed
+  - ✅ Graph enforces per-user permissions server-side on every write
+- **Residual Risk**: LOW
+
+#### T7.3: Content Exfiltration / Malware Upload via LLM-Authored Files
+- **Risk**: MEDIUM
+- **Attack Vector**: Injected model uploads sensitive conversation content or malicious files into shared drives
+- **Mitigations**:
+  - ✅ Upload size caps (15 MB decoded; ~700 KB practical via the 1 MB MCP body limit)
+  - ✅ `file.created` audit events (who, where, size)
+  - ✅ Tenant-side DLP / Defender for Office 365 still applies to all uploaded content
+- **Residual Risk**: MEDIUM — same class as T7.1; bounded by client approval UX and audit trail
+
 ## Security Controls Summary
 
 ### Implemented Controls
@@ -230,6 +267,7 @@ This document outlines the security threats, mitigations, and residual risks for
 | Non-root Container | ✅ Enabled | UID 1001 |
 | Security Headers | ✅ Enabled | Helmet.js |
 | CORS | ✅ Restricted | Same-origin default |
+| Write Tools Opt-in | ✅ Default off | `ENABLE_WRITE_TOOLS` / `ENABLE_PERMANENT_DELETE`, soft-delete default, mutation audit events |
 
 ### Recommended Production Controls
 
