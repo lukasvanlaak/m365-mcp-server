@@ -1,4 +1,4 @@
-import { Client } from '@microsoft/microsoft-graph-client';
+import { Client, ResponseType } from '@microsoft/microsoft-graph-client';
 import { config } from '../utils/config.js';
 import { logger } from '../utils/logger.js';
 import type { TokenSet } from '../auth/session.js';
@@ -210,9 +210,25 @@ export interface SearchHitsContainer {
   hits: SearchHit[];
 }
 
+// Write-operation types
+export type ConflictBehavior = 'rename' | 'replace' | 'fail';
+
+export type CopyResult =
+  | { status: 'completed'; item: GraphDriveItem }
+  | { status: 'inProgress'; monitorUrl: string };
+
 // Rate limiting / retry configuration
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 1000;
+
+// Upload configuration. Graph requires an upload session for files > 4 MB and
+// chunk sizes that are multiples of 320 KiB; 16 * 320 KiB = 5 MiB per chunk.
+const SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE = 16 * 327_680;
+
+// Async-copy monitor polling defaults (injectable per call for tests)
+const COPY_POLL_INTERVAL_MS = 1000;
+const COPY_MAX_POLLS = 5;
 
 function isGraphError(err: unknown): err is { statusCode: number; code?: string; message?: string } {
   return (
@@ -822,6 +838,301 @@ export class GraphClient {
       mimeType: item.file.mimeType ?? 'application/octet-stream',
       size,
     };
+  }
+
+  // === Drive Write Operations ===
+
+  /**
+   * Path prefix for path-based addressing under a parent item.
+   * Root: /drives/{d}/root, folder: /drives/{d}/items/{id}.
+   */
+  private driveParentBase(driveId: string, parentItemId?: string): string {
+    const drive = `/drives/${encodeURIComponent(driveId)}`;
+    return parentItemId ? `${drive}/items/${encodeURIComponent(parentItemId)}` : `${drive}/root`;
+  }
+
+  /**
+   * Upload a file. Dispatches to a simple PUT for content <= 4 MB and to a
+   * resumable upload session for larger content.
+   */
+  async uploadFile(options: {
+    driveId: string;
+    fileName: string;
+    content: Buffer;
+    parentItemId?: string;
+    conflictBehavior?: ConflictBehavior;
+  }): Promise<GraphDriveItem> {
+    const { driveId, fileName, content, parentItemId, conflictBehavior = 'rename' } = options;
+
+    if (content.length <= SIMPLE_UPLOAD_LIMIT) {
+      return this.uploadSmallFile(driveId, fileName, content, parentItemId, conflictBehavior);
+    }
+    return this.uploadLargeFile(driveId, fileName, content, parentItemId, conflictBehavior);
+  }
+
+  private async uploadSmallFile(
+    driveId: string,
+    fileName: string,
+    content: Buffer,
+    parentItemId: string | undefined,
+    conflictBehavior: ConflictBehavior
+  ): Promise<GraphDriveItem> {
+    const base = this.driveParentBase(driveId, parentItemId);
+    const endpoint = `${base}:/${encodeURIComponent(fileName)}:/content`;
+
+    return this.executeWithRetry(
+      () =>
+        this.client
+          .api(endpoint)
+          .query({ '@microsoft.graph.conflictBehavior': conflictBehavior })
+          .put(content),
+      'uploadSmallFile'
+    );
+  }
+
+  private async uploadLargeFile(
+    driveId: string,
+    fileName: string,
+    content: Buffer,
+    parentItemId: string | undefined,
+    conflictBehavior: ConflictBehavior
+  ): Promise<GraphDriveItem> {
+    const base = this.driveParentBase(driveId, parentItemId);
+    const endpoint = `${base}:/${encodeURIComponent(fileName)}:/createUploadSession`;
+
+    const session = await this.executeWithRetry(
+      () =>
+        this.client.api(endpoint).post({
+          item: {
+            '@microsoft.graph.conflictBehavior': conflictBehavior,
+            name: fileName,
+          },
+        }),
+      'createUploadSession'
+    );
+
+    const uploadUrl = (session as { uploadUrl?: string }).uploadUrl;
+    if (!uploadUrl) {
+      throw new Error('Graph did not return an upload session URL');
+    }
+
+    const total = content.length;
+    for (let start = 0; start < total; start += UPLOAD_CHUNK_SIZE) {
+      const end = Math.min(start + UPLOAD_CHUNK_SIZE, total) - 1;
+      const chunk = content.subarray(start, end + 1);
+
+      // The uploadUrl is pre-authenticated; Graph requires the Authorization
+      // header to be OMITTED, so chunks go through plain fetch, not the SDK.
+      const item = await this.executeWithRetry(async () => {
+        const res = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Length': String(chunk.length),
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+          },
+          body: chunk,
+        });
+        if (!res.ok) {
+          const err = new Error(`Upload chunk failed with status ${res.status}`) as Error & {
+            statusCode: number;
+          };
+          err.statusCode = res.status;
+          throw err;
+        }
+        // 200/201 with the driveItem on the final chunk; 202 while in progress
+        if (res.status === 200 || res.status === 201) {
+          return (await res.json()) as GraphDriveItem;
+        }
+        return null;
+      }, 'uploadLargeFile.chunk');
+
+      if (item) return item;
+    }
+
+    throw new Error('Upload session finished without returning the created item');
+  }
+
+  async createFolder(options: {
+    driveId: string;
+    name: string;
+    parentItemId?: string;
+    conflictBehavior?: ConflictBehavior;
+  }): Promise<GraphDriveItem> {
+    const { driveId, name, parentItemId, conflictBehavior = 'rename' } = options;
+    const base = this.driveParentBase(driveId, parentItemId);
+
+    return this.executeWithRetry(
+      () =>
+        this.client.api(`${base}/children`).post({
+          name,
+          folder: {},
+          '@microsoft.graph.conflictBehavior': conflictBehavior,
+        }),
+      'createFolder'
+    );
+  }
+
+  async renameDriveItem(driveId: string, itemId: string, newName: string): Promise<GraphDriveItem> {
+    return this.executeWithRetry(
+      () =>
+        this.client
+          .api(`/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}`)
+          .patch({ name: newName }),
+      'renameDriveItem'
+    );
+  }
+
+  /**
+   * Move an item to another folder within the SAME drive (Graph PATCH limitation).
+   * Cross-drive moves must be done as copy + delete.
+   */
+  async moveDriveItem(options: {
+    driveId: string;
+    itemId: string;
+    targetParentId: string;
+    newName?: string;
+  }): Promise<GraphDriveItem> {
+    const { driveId, itemId, targetParentId, newName } = options;
+
+    return this.executeWithRetry(
+      () =>
+        this.client
+          .api(`/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}`)
+          .patch({
+            parentReference: { id: targetParentId },
+            ...(newName ? { name: newName } : {}),
+          }),
+      'moveDriveItem'
+    );
+  }
+
+  /**
+   * Copy an item. Graph performs copies asynchronously (202 + monitor URL);
+   * this polls the monitor briefly and returns either the completed item or
+   * the monitor URL when the copy is still running server-side.
+   * Omitting target ids copies into the item's current folder (a newName is
+   * then usually required to avoid a name conflict).
+   */
+  async copyDriveItem(options: {
+    driveId: string;
+    itemId: string;
+    targetDriveId?: string;
+    targetParentId?: string;
+    newName?: string;
+    pollIntervalMs?: number;
+    maxPolls?: number;
+  }): Promise<CopyResult> {
+    const {
+      driveId,
+      itemId,
+      targetDriveId,
+      targetParentId,
+      newName,
+      pollIntervalMs = COPY_POLL_INTERVAL_MS,
+      maxPolls = COPY_MAX_POLLS,
+    } = options;
+
+    const body: Record<string, unknown> = {};
+    if (targetDriveId || targetParentId) {
+      // parentReference needs an item id; resolve the target drive's root when
+      // only a drive was given.
+      let parentId = targetParentId;
+      if (!parentId) {
+        const root = await this.executeWithRetry(
+          () => this.client.api(`/drives/${encodeURIComponent(targetDriveId!)}/root`).select('id').get(),
+          'copyDriveItem.resolveRoot'
+        );
+        parentId = (root as { id?: string }).id;
+      }
+      body['parentReference'] = {
+        driveId: targetDriveId ?? driveId,
+        id: parentId,
+      };
+    }
+    if (newName) {
+      body['name'] = newName;
+    }
+
+    const response = await this.executeWithRetry(
+      () =>
+        this.client
+          .api(`/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/copy`)
+          .responseType(ResponseType.RAW)
+          .post(body),
+      'copyDriveItem'
+    );
+
+    const monitorUrl = (response as Response).headers?.get?.('location');
+    if (!monitorUrl) {
+      throw new Error('Graph did not return a copy monitor URL');
+    }
+
+    const resolveDriveId = targetDriveId ?? driveId;
+
+    for (let poll = 0; poll < maxPolls; poll++) {
+      if (pollIntervalMs > 0) {
+        await sleep(pollIntervalMs);
+      }
+
+      // The monitor URL is pre-authenticated (no Authorization header) and may
+      // redirect to the created item when done — handle redirects manually.
+      const res = await fetch(monitorUrl, { redirect: 'manual' });
+
+      if (res.status >= 300 && res.status < 400) {
+        const itemUrl = res.headers.get('location') ?? '';
+        const resourceId = itemUrl.split('/').pop();
+        if (resourceId) {
+          const item = await this.getDriveItem(resolveDriveId, resourceId);
+          return { status: 'completed', item };
+        }
+        return { status: 'inProgress', monitorUrl };
+      }
+
+      const status = (await res.json()) as {
+        status?: string;
+        resourceId?: string;
+        error?: { message?: string };
+      };
+
+      if (status.status === 'completed' && status.resourceId) {
+        const item = await this.getDriveItem(resolveDriveId, status.resourceId);
+        return { status: 'completed', item };
+      }
+      if (status.status === 'failed') {
+        throw new Error(`Copy failed: ${status.error?.message ?? 'unknown error'}`);
+      }
+    }
+
+    return { status: 'inProgress', monitorUrl };
+  }
+
+  /**
+   * Delete an item (soft delete — the item moves to the drive's recycle bin).
+   */
+  async deleteDriveItem(driveId: string, itemId: string): Promise<void> {
+    await this.executeWithRetry(
+      () =>
+        this.client
+          .api(`/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}`)
+          .delete(),
+      'deleteDriveItem'
+    );
+  }
+
+  /**
+   * Permanently delete an item, bypassing the recycle bin.
+   * Supported on OneDrive for Business / SharePoint drives only.
+   */
+  async permanentDeleteDriveItem(driveId: string, itemId: string): Promise<void> {
+    await this.executeWithRetry(
+      () =>
+        this.client
+          .api(
+            `/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/permanentDelete`
+          )
+          .post({}),
+      'permanentDeleteDriveItem'
+    );
   }
 }
 

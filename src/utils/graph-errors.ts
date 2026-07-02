@@ -53,6 +53,14 @@ const ERROR_MAP: Record<string, (fields: GraphLikeError) => string> = {
     "This mailbox does not support the REST API. The mailbox parameter may point to a group or resource mailbox. " +
     "Use only user mailboxes or shared mailboxes.",
 
+  nameAlreadyExists: () =>
+    "An item with this name already exists in the target folder. " +
+    "Remediation: retry with conflict_behavior='rename' (auto-renames like 'file 1.txt') or choose a different name.",
+
+  invalidRequest: () =>
+    "Microsoft Graph rejected the request as invalid. A parameter (name, folder id, or content) may be malformed. " +
+    "Remediation: verify the target folder id via a listing tool and check the item name for illegal characters.",
+
   AuthenticationError: () =>
     "Authentication has expired. Please re-authenticate to continue.",
 };
