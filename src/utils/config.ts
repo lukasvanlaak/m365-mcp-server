@@ -50,8 +50,30 @@ const configSchema = z.object({
 
   // DCR security
   oauthAllowedRedirectPatterns: z.string().optional(), // Comma-separated URL patterns
+
+  // Write operations (opt-in; changes requested Graph scopes and forces one-time re-auth when toggled on)
+  enableWriteTools: z
+    .string()
+    .transform((val) => val === 'true' || val === '1')
+    .pipe(z.boolean())
+    .or(z.boolean())
+    .default(false),
+  enablePermanentDelete: z
+    .string()
+    .transform((val) => val === 'true' || val === '1')
+    .pipe(z.boolean())
+    .or(z.boolean())
+    .default(false),
 })
   .superRefine((data, ctx) => {
+    if (data.enablePermanentDelete && !data.enableWriteTools) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['enablePermanentDelete'],
+        message:
+          'ENABLE_PERMANENT_DELETE requires ENABLE_WRITE_TOOLS=true (permanent delete is a write-tool variant)',
+      });
+    }
     if (data.sessionTtlSecs < data.oauthRefreshTokenLifetimeSecs) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -120,6 +142,9 @@ function loadConfig(): Config {
     oauthAuthCodeLifetimeSecs: process.env['OAUTH_AUTH_CODE_LIFETIME_SECS'],
     oauthAllowDynamicRegistration: process.env['OAUTH_ALLOW_DYNAMIC_REGISTRATION'],
     oauthAllowedRedirectPatterns: process.env['OAUTH_ALLOWED_REDIRECT_PATTERNS'],
+    // Write operations
+    enableWriteTools: process.env['ENABLE_WRITE_TOOLS'],
+    enablePermanentDelete: process.env['ENABLE_PERMANENT_DELETE'],
   };
 
   const result = configSchema.safeParse(rawConfig);
@@ -136,8 +161,11 @@ function loadConfig(): Config {
 
 export const config = loadConfig();
 
-// OAuth scopes for Microsoft Graph
-export const GRAPH_SCOPES = [
+// OAuth scopes for Microsoft Graph.
+// Read scopes are always requested; write scopes only when ENABLE_WRITE_TOOLS=true.
+// Note: scope-check invalidates sessions missing a required scope, so toggling the
+// flag ON forces a one-time re-auth (with incremental consent) for existing sessions.
+export const BASE_GRAPH_SCOPES = [
   'openid',
   'offline_access',
   'https://graph.microsoft.com/User.Read',
@@ -147,6 +175,23 @@ export const GRAPH_SCOPES = [
   'https://graph.microsoft.com/Sites.Read.All',
   'https://graph.microsoft.com/Calendars.Read',
 ];
+
+// Files.ReadWrite.All (not Files.ReadWrite): tools address arbitrary drives via
+// /drives/{driveId} (SharePoint libraries, shared files) — the non-.All variant only
+// covers the user's own OneDrive. Both are delegated; Graph still enforces the user's
+// actual permissions server-side.
+export const WRITE_GRAPH_SCOPES = [
+  'https://graph.microsoft.com/Files.ReadWrite.All',
+  'https://graph.microsoft.com/Sites.ReadWrite.All',
+];
+
+export function computeGraphScopes(enableWriteTools: boolean): string[] {
+  return enableWriteTools
+    ? [...BASE_GRAPH_SCOPES, ...WRITE_GRAPH_SCOPES]
+    : [...BASE_GRAPH_SCOPES];
+}
+
+export const GRAPH_SCOPES = computeGraphScopes(config.enableWriteTools);
 
 // OAuth endpoints
 export const getOAuthEndpoints = (tenantId: string) => ({
